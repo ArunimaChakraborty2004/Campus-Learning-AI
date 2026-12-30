@@ -1,0 +1,606 @@
+import io
+import json
+import os
+import re
+import tempfile
+import textwrap
+from typing import Any, Dict, List, Optional
+
+import cv2
+import numpy as np
+import streamlit as st
+from PIL import Image, ImageDraw, ImageFont
+
+try:
+    from google import genai
+    from google.genai import types
+    GENAI_AVAILABLE = True
+except ImportError:
+    GENAI_AVAILABLE = False
+
+try:
+    from pypdf import PdfReader
+    PYPDF_AVAILABLE = True
+except ImportError:
+    PYPDF_AVAILABLE = False
+
+
+# ---------------------------------------------------------------------------
+# Page Configuration & Styling
+# ---------------------------------------------------------------------------
+st.set_page_config(
+    page_title="Campus Learning AI — Gen AI CIA 3",
+    page_icon="🎓",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background-color: #0b1120;
+        color: #f1f5f9;
+    }
+    .main-header {
+        background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 55%, #2563eb 100%);
+        padding: 1.75rem 2.25rem;
+        border-radius: 16px;
+        color: white;
+        margin-bottom: 1.5rem;
+        border: 1px solid #1e40af;
+        box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5);
+    }
+    .main-header h1 {
+        margin: 0;
+        font-size: 2.1rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+    }
+    .main-header p {
+        margin: 0.45rem 0 0 0;
+        opacity: 0.9;
+        font-size: 1rem;
+    }
+    .stat-card {
+        background: #111827;
+        border: 1px solid #1f2937;
+        border-radius: 12px;
+        padding: 0.9rem 1.2rem;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+        text-align: center;
+    }
+    .stat-value {
+        font-size: 1.4rem;
+        font-weight: 700;
+        color: #60a5fa;
+    }
+    .stat-label {
+        font-size: 0.8rem;
+        color: #94a3b8;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+    }
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 8px;
+        background-color: #111827;
+        padding: 6px;
+        border-radius: 12px;
+        border: 1px solid #1f2937;
+    }
+    .stTabs [data-baseweb="tab"] {
+        border-radius: 8px;
+        padding: 8px 16px;
+        font-weight: 600;
+        color: #cbd5e1;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helper Functions: Text Extraction & Gemini Client
+# ---------------------------------------------------------------------------
+SAMPLE_NOTES = """Unit 3: Transformers and Attention Mechanisms
+1. Self-Attention: Allows a model to weigh the importance of different words in a sequence relative to each other. Query (Q), Key (K), and Value (V) matrices are computed from input embeddings.
+2. Scaled Dot-Product Attention: Attention(Q, K, V) = softmax((Q * K^T) / sqrt(d_k)) * V. Scaling by sqrt(d_k) prevents vanishing gradients in softmax for large dimensions.
+3. Multi-Head Attention: Runs multiple attention heads in parallel to capture different syntactic and semantic relationships simultaneously.
+4. Positional Encoding: Since Transformers have no recurrence, sine and cosine functions of different frequencies are added to input embeddings to inject token order.
+5. Encoder-Decoder Architecture: The encoder maps input sequences to continuous representations; the decoder generates output tokens auto-regressively using masked self-attention and cross-attention.
+6. Applications: Large Language Models (GPT, Gemini), machine translation, document summarization, and vision transformers (ViT).
+"""
+
+
+def extract_text_from_upload(uploaded_file) -> str:
+    """Extract plain text from .txt, .md, or .pdf uploads."""
+    if uploaded_file is None:
+        return ""
+    name = uploaded_file.name.lower()
+    raw_bytes = uploaded_file.read()
+    if name.endswith((".txt", ".md", ".csv")):
+        return raw_bytes.decode("utf-8", errors="replace")
+    if name.endswith(".pdf"):
+        if not PYPDF_AVAILABLE:
+            st.warning("`pypdf` is not installed. Please paste text or upload a `.txt`/`.md` file.")
+            return ""
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        pages = [page.extract_text() or "" for page in reader.pages]
+        return "\n".join(pages).strip()
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def get_genai_client(api_key: str):
+    if not GENAI_AVAILABLE or not api_key.strip():
+        return None
+    return genai.Client(api_key=api_key.strip())
+
+
+def call_gemini_text(client, prompt: str) -> Optional[str]:
+    """Call Gemini 2.5 Flash for text generation."""
+    if client is None:
+        return None
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        return response.text
+    except Exception as exc:
+        st.error(f"Gemini API error: {exc}")
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Offline / Fallback Generators (so the app works even without an API key)
+# ---------------------------------------------------------------------------
+def fallback_summary_and_quiz(text: str) -> Dict[str, Any]:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    title = lines[0][:80] if lines else "Uploaded Study Material"
+    bullets = lines[1:6] if len(lines) > 1 else [text[:180]]
+    summary_md = f"### 📌 Topic: {title}\n\n**Key Takeaways:**\n" + "\n".join(
+        f"- {b}" for b in bullets
+    )
+    quiz = [
+        {
+            "question": f"What is the primary focus of '{title}'?",
+            "options": [
+                "Core concepts and mechanisms described in the uploaded notes",
+                "Unrelated historical trivia",
+                "Hardware assembly instructions",
+                "Financial accounting standards",
+            ],
+            "answer_index": 0,
+            "explanation": "The uploaded document directly introduces and explains these core concepts.",
+        },
+        {
+            "question": "Which of the following is highlighted in the material?",
+            "options": [
+                bullets[0][:70] if bullets else "Key concept 1",
+                "None of the above",
+                "Only deprecated methods",
+                "Randomly generated noise",
+            ],
+            "answer_index": 0,
+            "explanation": "This point appears directly in the uploaded study notes.",
+        },
+        {
+            "question": "Why is structured summarization useful for exam preparation?",
+            "options": [
+                "It condenses key definitions and relationships for quick revision",
+                "It removes all important formulas",
+                "It replaces the need to read any questions",
+                "It only works for images",
+            ],
+            "answer_index": 0,
+            "explanation": "Structured summaries help students recall high-yield concepts quickly.",
+        },
+    ]
+    return {"summary": summary_md, "quiz": quiz}
+
+
+def fallback_exam_predictor(text: str, subject: str) -> str:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    topic = lines[0][:60] if lines else subject
+    return f"""### 📝 Predicted End-Semester Question Paper ({subject})
+**Based on:** `{topic}`
+
+#### **Part A — Short Answer Questions (2 Marks Each)**
+1. Define the core concept introduced in *{topic}*. *(High Probability)*
+2. List any two key advantages or applications mentioned in the unit. *(Medium Probability)*
+3. State the main formula or architectural component discussed. *(High Probability)*
+
+#### **Part B — Medium Answer Questions (5 Marks Each)**
+1. Explain the working mechanism of the primary technique in *{topic}* with a neat diagram. *(High Probability)*
+2. Compare and contrast the key components or variants covered in the notes. *(Medium Probability)*
+
+#### **Part C — Long Answer / Essay Questions (10 Marks Each)**
+1. Discuss the complete architecture, mathematical formulation, and real-world applications of *{topic}* in detail. *(Very High Probability)*
+"""
+
+
+def render_fallback_infographic(text: str, title: str = "Campus Learning AI — Infographic") -> Image.Image:
+    """Create a clean, high-resolution PNG infographic using Pillow."""
+    width, height = 1080, 1350
+    img = Image.new("RGB", (width, height), color=(248, 250, 252))
+    draw = ImageDraw.Draw(img)
+
+    # Header banner
+    draw.rectangle([(0, 0), (width, 200)], fill=(30, 58, 138))
+    font_title = ImageFont.load_default()
+
+    # Draw title
+    draw.text((50, 55), title[:48], fill=(255, 255, 255), font=font_title)
+    draw.text((50, 110), "VISUAL STUDY INFOGRAPHIC | GEN AI CIA-3", fill=(191, 219, 254), font=font_title)
+
+    # Extract key points
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    points = lines[:5] if lines else ["Key Concept 1", "Key Concept 2", "Key Concept 3"]
+
+    colors = [
+        (59, 130, 246),
+        (16, 185, 129),
+        (139, 92, 246),
+        (245, 158, 11),
+        (236, 72, 153),
+    ]
+
+    y = 240
+    for idx, pt in enumerate(points):
+        box_h = 180
+        accent = colors[idx % len(colors)]
+        # Card background
+        draw.rounded_rectangle([(50, y), (width - 50, y + box_h)], radius=18, fill=(255, 255, 255), outline=(226, 232, 240), width=2)
+        # Left accent bar
+        draw.rounded_rectangle([(50, y), (72, y + box_h)], radius=8, fill=accent)
+        # Number badge
+        draw.ellipse([(95, y + 25), (145, y + 75)], fill=accent)
+        draw.text((114, y + 43), str(idx + 1), fill=(255, 255, 255), font=font_title)
+        # Wrapped text
+        wrapped = textwrap.wrap(pt, width=75)[:4]
+        text_y = y + 32
+        for wline in wrapped:
+            draw.text((170, text_y), wline, fill=(30, 41, 59), font=font_title)
+            text_y += 28
+        y += box_h + 30
+
+    # Footer
+    draw.rectangle([(0, height - 80), (width, height)], fill=(15, 23, 42))
+    draw.text((50, height - 48), "Generated by Campus Learning AI — Study Smart", fill=(148, 163, 184), font=font_title)
+    return img
+
+
+def generate_trailer_video(text: str, title: str = "Campus Learning AI Trailer") -> str:
+    """Synthesize a high-quality WebM trailer video with cards, progress bar, and cross-fade transitions."""
+    width, height = 1280, 720
+    fps = 24
+    seconds_per_slide = 3
+    hold_frames = fps * seconds_per_slide
+    fade_frames = 10
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    slides = [("COURSE OVERVIEW", title[:55])]
+    for i, ln in enumerate(lines[:4], start=1):
+        slides.append((f"KEY HIGHLIGHT #{i}", ln[:150]))
+    slides.append(("EXAM READY", "Summarize • Predict • Visualize — Campus Learning AI"))
+
+    tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".webm")
+    out_path = tmp_file.name
+    tmp_file.close()
+
+    fourcc = cv2.VideoWriter_fourcc(*"VP80")
+    writer = cv2.VideoWriter(out_path, fourcc, fps, (width, height))
+    font_badge = ImageFont.load_default(size=22)
+    font_heading = ImageFont.load_default(size=34)
+    font_body = ImageFont.load_default(size=38)
+    font_footer = ImageFont.load_default(size=20)
+
+    palettes = [
+        ((15, 23, 42), (37, 99, 235)),
+        ((17, 24, 39), (16, 185, 129)),
+        ((23, 37, 84), (139, 92, 246)),
+        ((19, 78, 74), (245, 158, 11)),
+        ((59, 7, 100), (236, 72, 153)),
+        ((15, 23, 42), (59, 130, 246)),
+    ]
+
+    rendered_slides: List[np.ndarray] = []
+    total_slides = len(slides)
+
+    for idx, (heading, body) in enumerate(slides):
+        bg, accent = palettes[idx % len(palettes)]
+        pil_img = Image.new("RGB", (width, height), color=bg)
+        draw = ImageDraw.Draw(pil_img)
+
+        # Subtle top accent bar
+        draw.rectangle([(0, 0), (width, 10)], fill=accent)
+
+        # Center card
+        draw.rounded_rectangle(
+            [(80, 100), (width - 80, height - 110)],
+            radius=24,
+            fill=(30, 41, 59),
+            outline=accent,
+            width=3,
+        )
+
+        # Badge pill
+        draw.rounded_rectangle([(120, 140), (340, 185)], radius=20, fill=accent)
+        draw.text((140, 150), f"SLIDE {idx + 1} OF {total_slides}", fill=(255, 255, 255), font=font_badge)
+
+        # Heading & body
+        draw.text((120, 220), heading, fill=(147, 197, 253), font=font_heading)
+        wrapped = textwrap.wrap(body, width=44)[:5]
+        y = 290
+        for wline in wrapped:
+            draw.text((120, y), wline, fill=(248, 250, 252), font=font_body)
+            y += 56
+
+        # Progress bar at bottom
+        progress_w = int(((idx + 1) / total_slides) * (width - 160))
+        draw.rounded_rectangle([(80, height - 60), (width - 80, height - 46)], radius=7, fill=(51, 65, 85))
+        draw.rounded_rectangle([(80, height - 60), (80 + progress_w, height - 46)], radius=7, fill=accent)
+        draw.text((80, height - 92), "Campus Learning AI • Gen AI CIA-3", fill=(148, 163, 184), font=font_footer)
+
+        rendered_slides.append(cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR))
+
+    for idx, frame in enumerate(rendered_slides):
+        for _ in range(hold_frames):
+            writer.write(frame)
+        if idx < len(rendered_slides) - 1:
+            next_frame = rendered_slides[idx + 1]
+            for f in range(1, fade_frames + 1):
+                alpha = f / (fade_frames + 1)
+                blended = cv2.addWeighted(frame, 1.0 - alpha, next_frame, alpha, 0)
+                writer.write(blended)
+
+    writer.release()
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Sidebar: API Key & File Upload
+# ---------------------------------------------------------------------------
+with st.sidebar:
+    st.header("⚙️ Configuration")
+    api_key = st.text_input(
+        "Gemini API Key (Optional)",
+        value=os.environ.get("GEMINI_API_KEY", ""),
+        type="password",
+        help="Provide a Gemini API key for live LLM/Imagen generation. Leave blank to use built-in Demo Mode.",
+    )
+    client = get_genai_client(api_key)
+    if client:
+        st.success("Gemini API connected")
+    else:
+        st.info("Running in Demo / Offline Mode (no API key required)")
+
+    st.divider()
+    st.header("📂 Upload Study Material")
+    uploaded_file = st.file_uploader(
+        "Upload Notes / Syllabus (.txt, .md, .pdf)",
+        type=["txt", "md", "pdf"],
+    )
+    use_sample = st.button("Load Sample Lecture Notes")
+
+if "input_text" not in st.session_state:
+    st.session_state["input_text"] = SAMPLE_NOTES
+
+if uploaded_file is not None:
+    extracted = extract_text_from_upload(uploaded_file)
+    if extracted:
+        st.session_state["input_text"] = extracted
+elif use_sample:
+    st.session_state["input_text"] = SAMPLE_NOTES
+
+
+# ---------------------------------------------------------------------------
+# Main Header
+# ---------------------------------------------------------------------------
+st.markdown(
+    """
+    <div class="main-header">
+        <h1>🎓 Campus Learning AI — Gen AI CIA 3</h1>
+        <p>All-in-one study assistant: Summarizer & Quiz Generator • End-Sem Question Predictor • Infographic Generator • Trailer Video Generator</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+with st.expander("📄 View / Edit Input Study Material", expanded=False):
+    st.session_state["input_text"] = st.text_area(
+        "Current Input Text",
+        value=st.session_state["input_text"],
+        height=200,
+    )
+
+input_text = st.session_state["input_text"].strip()
+
+word_count = len(input_text.split()) if input_text else 0
+line_count = len([ln for ln in input_text.splitlines() if ln.strip()]) if input_text else 0
+read_mins = max(1, round(word_count / 180)) if word_count else 0
+
+c1, c2, c3, c4 = st.columns(4)
+with c1:
+    st.markdown(f'<div class="stat-card"><div class="stat-value">{word_count}</div><div class="stat-label">Words Loaded</div></div>', unsafe_allow_html=True)
+with c2:
+    st.markdown(f'<div class="stat-card"><div class="stat-value">{line_count}</div><div class="stat-label">Key Lines</div></div>', unsafe_allow_html=True)
+with c3:
+    st.markdown(f'<div class="stat-card"><div class="stat-value">{read_mins} min</div><div class="stat-label">Est. Read Time</div></div>', unsafe_allow_html=True)
+with c4:
+    mode_label = "Gemini AI" if client else "Demo Mode"
+    st.markdown(f'<div class="stat-card"><div class="stat-value">{mode_label}</div><div class="stat-label">Active Engine</div></div>', unsafe_allow_html=True)
+
+st.write("")
+
+# ---------------------------------------------------------------------------
+# Four Modules in Tabs (Single-File Unified Screen)
+# ---------------------------------------------------------------------------
+tab1, tab2, tab3, tab4 = st.tabs(
+    [
+        "📘 Module 1: Summary & Quiz",
+        "📝 Module 2: End-Sem Predictor",
+        "🎨 Module 3: Infographic",
+        "🎬 Module 4: Video Trailer",
+    ]
+)
+
+# ========================== MODULE 1 ==========================
+with tab1:
+    st.subheader("Module 1: Summarization & Quiz Generator")
+    if st.button("Generate Summary & Quiz", type="primary", key="btn_m1"):
+        if not input_text:
+            st.warning("Please upload a file or enter study text first.")
+        else:
+            with st.spinner("Generating summary and quiz..."):
+                result = None
+                if client:
+                    prompt = (
+                        "Summarize the following study material with a clear title and bullet takeaways, "
+                        "and generate 3 multiple-choice questions. Return ONLY valid JSON with keys "
+                        "'summary' (markdown string) and 'quiz' (list of objects with 'question', "
+                        "'options' (4 strings), 'answer_index' (0-3), 'explanation').\n\n"
+                        f"Material:\n{input_text[:8000]}"
+                    )
+                    raw = call_gemini_text(client, prompt)
+                    if raw:
+                        cleaned = re.sub(r"^```json|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+                        try:
+                            result = json.loads(cleaned)
+                        except json.JSONDecodeError:
+                            result = None
+                if result is None:
+                    result = fallback_summary_and_quiz(input_text)
+                st.session_state["m1_result"] = result
+
+    if "m1_result" in st.session_state:
+        res = st.session_state["m1_result"]
+        st.markdown(res["summary"])
+        st.divider()
+        st.markdown("### 🧠 Interactive Quiz")
+        user_answers = []
+        for idx, q in enumerate(res["quiz"]):
+            st.markdown(f"**Q{idx + 1}. {q['question']}**")
+            choice = st.radio(
+                f"Select answer for Q{idx + 1}",
+                q["options"],
+                key=f"quiz_q_{idx}",
+                label_visibility="collapsed",
+            )
+            user_answers.append(q["options"].index(choice))
+
+        if st.button("Submit Quiz", key="btn_submit_quiz"):
+            score = 0
+            for idx, q in enumerate(res["quiz"]):
+                if user_answers[idx] == q["answer_index"]:
+                    score += 1
+                    st.success(f"Q{idx + 1}: Correct! {q['explanation']}")
+                else:
+                    correct_opt = q["options"][q["answer_index"]]
+                    st.error(f"Q{idx + 1}: Incorrect. Correct answer: **{correct_opt}**. {q['explanation']}")
+            st.info(f"Final Score: **{score} / {len(res['quiz'])}**")
+
+
+# ========================== MODULE 2 ==========================
+with tab2:
+    st.subheader("Module 2: End-Sem Question Paper Predictor")
+    col1, col2 = st.columns(2)
+    with col1:
+        subject_name = st.text_input("Subject / Course Name", value="Generative AI")
+    with col2:
+        total_marks = st.selectbox("Exam Pattern", ["100 Marks (Part A/B/C)", "50 Marks (Mid/End Sem)"])
+
+    if st.button("Predict Question Paper", type="primary", key="btn_m2"):
+        if not input_text:
+            st.warning("Please upload a file or enter study text first.")
+        else:
+            with st.spinner("Analyzing syllabus & predicting high-probability questions..."):
+                predicted = None
+                if client:
+                    prompt = (
+                        f"You are an experienced university professor for '{subject_name}'. "
+                        f"Based on the following study material, predict an End-Semester Question Paper "
+                        f"following the '{total_marks}' format. Include Part A (Short 2-mark questions), "
+                        f"Part B (Medium 5-mark questions), and Part C (Long 10-mark questions), "
+                        f"each tagged with [High/Medium Probability].\n\nMaterial:\n{input_text[:8000]}"
+                    )
+                    predicted = call_gemini_text(client, prompt)
+                if not predicted:
+                    predicted = fallback_exam_predictor(input_text, subject_name)
+                st.session_state["m2_result"] = predicted
+
+    if "m2_result" in st.session_state:
+        st.markdown(st.session_state["m2_result"])
+
+
+# ========================== MODULE 3 ==========================
+with tab3:
+    st.subheader("Module 3: Infographic Image Generation")
+    infographic_title = st.text_input("Infographic Title", value="Campus Learning AI — Key Concepts")
+
+    if st.button("Generate Infographic", type="primary", key="btn_m3"):
+        if not input_text:
+            st.warning("Please upload a file or enter study text first.")
+        else:
+            with st.spinner("Generating infographic..."):
+                img_obj = None
+                if client:
+                    try:
+                        img_prompt = (
+                            f"Clean modern educational infographic titled '{infographic_title}' "
+                            f"summarizing these concepts visually with icons and flat vector style: "
+                            f"{input_text[:500]}"
+                        )
+                        response = client.models.generate_images(
+                            model="imagen-3.0-generate-002",
+                            prompt=img_prompt,
+                            config=types.GenerateImagesConfig(number_of_images=1),
+                        )
+                        if response.generated_images:
+                            img_bytes = response.generated_images[0].image.image_bytes
+                            img_obj = Image.open(io.BytesIO(img_bytes))
+                    except Exception:
+                        img_obj = None
+
+                if img_obj is None:
+                    img_obj = render_fallback_infographic(input_text, infographic_title)
+
+                st.session_state["m3_image"] = img_obj
+
+    if "m3_image" in st.session_state:
+        img = st.session_state["m3_image"]
+        st.image(img, caption="Generated Study Infographic", use_column_width=True)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        st.download_button(
+            "⬇️ Download Infographic (PNG)",
+            data=buf.getvalue(),
+            file_name="study_infographic.png",
+            mime="image/png",
+        )
+
+
+# ========================== MODULE 4 ==========================
+with tab4:
+    st.subheader("Module 4: Video Generation (Input File Trailer)")
+    trailer_title = st.text_input("Trailer Title", value="Course & Notes Trailer")
+
+    if st.button("Generate Trailer Video", type="primary", key="btn_m4"):
+        if not input_text:
+            st.warning("Please upload a file or enter study text first.")
+        else:
+            with st.spinner("Rendering MP4 trailer video..."):
+                video_path = generate_trailer_video(input_text, trailer_title)
+                st.session_state["m4_video"] = video_path
+
+    if "m4_video" in st.session_state and os.path.exists(st.session_state["m4_video"]):
+        with open(st.session_state["m4_video"], "rb") as vf:
+            video_bytes = vf.read()
+        st.video(video_bytes, format="video/webm")
+        st.download_button(
+            "⬇️ Download Trailer Video (WEBM)",
+            data=video_bytes,
+            file_name="study_trailer.webm",
+            mime="video/webm",
+        )
