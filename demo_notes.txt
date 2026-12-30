@@ -1,0 +1,8 @@
+Unit 4: Generative AI, Transformers & Multimodal Systems
+
+1. Large Language Models (LLMs): Built on the Transformer architecture using self-attention to model long-range dependencies in text.
+2. Self-Attention Formula: Attention(Q, K, V) = softmax((Q * K^T) / sqrt(d_k)) * V. Scaling by sqrt(d_k) stabilizes gradients during training.
+3. Retrieval-Augmented Generation (RAG): Combines a vector database retriever with an LLM generator to ground responses in external documents and reduce hallucinations.
+4. Diffusion Models for Image Generation: Learn to reverse a gradual noising process, enabling high-resolution text-to-image synthesis such as infographics and diagrams.
+5. Video Generation & Multimodal AI: Extends spatial-temporal attention to generate coherent video frames from text prompts or document summaries.
+6. Responsible AI & Evaluation: Key metrics include BLEU, ROUGE, perplexity, and human evaluation for factuality, bias, and safety.
