@@ -13,7 +13,6 @@ from PIL import Image, ImageDraw, ImageFont
 
 try:
     from google import genai
-    from google.genai import types
     GENAI_AVAILABLE = True
 except ImportError:
     GENAI_AVAILABLE = False
@@ -225,24 +224,56 @@ def fallback_summary_and_quiz(text: str) -> Dict[str, Any]:
     return {"summary": summary_md, "quiz": quiz}
 
 
-def fallback_exam_predictor(text: str, subject: str) -> str:
+EXAM_PATTERNS = {
+    # (part, marks per question, questions set, questions to answer)
+    "100 Marks (Part A/B/C)": [("A", 2, 10, 10), ("B", 5, 8, 6), ("C", 10, 7, 5)],
+    "50 Marks (Mid/End Sem)": [("A", 2, 5, 5), ("B", 5, 6, 4), ("C", 10, 3, 2)],
+}
+
+
+def describe_pattern(pattern: str) -> str:
+    return "\n".join(
+        f"Part {part}: set exactly {n} questions of {marks} marks each; "
+        f"students answer {k} (= {marks * k} marks)."
+        for part, marks, n, k in EXAM_PATTERNS[pattern]
+    )
+
+
+def fallback_exam_predictor(text: str, subject: str, pattern: str) -> str:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    topic = lines[0][:60] if lines else subject
-    return f"""### 📝 Predicted End-Semester Question Paper ({subject})
-**Based on:** `{topic}`
+    topics = []
+    for ln in lines[1:]:
+        term = re.sub(r"^\d+[\.\)]\s*", "", ln).split(":")[0].strip()
+        if 3 <= len(term) <= 70:
+            topics.append(term)
+    topics = topics or [lines[0][:60] if lines else subject]
+    stems = {
+        "A": ["Define {t}.", "State the purpose of {t}."],
+        "B": ["Explain {t} with a suitable example.", "Discuss the working of {t}."],
+        "C": ["Discuss {t} in detail, covering its design and applications.",
+              "Critically analyse the role of {t} in this unit."],
+    }
+    total = sum(marks * k for _, marks, _, k in EXAM_PATTERNS[pattern])
+    out = [f"### Predicted Question Paper: {subject}", f"**Maximum Marks: {total}**"]
+    number = 0
+    for part, marks, n, k in EXAM_PATTERNS[pattern]:
+        out.append(f"#### Part {part}: answer {k} of {n} ({k} x {marks} = {k * marks} marks)")
+        rows = []
+        for i in range(n):
+            number += 1
+            stem = stems[part][(i // len(topics)) % len(stems[part])]
+            rows.append(f"**Q{number}.** " + stem.format(t=topics[i % len(topics)]))
+        out.append("\n\n".join(rows))
+    return "\n\n".join(out)
 
-#### **Part A — Short Answer Questions (2 Marks Each)**
-1. Define the core concept introduced in *{topic}*. *(High Probability)*
-2. List any two key advantages or applications mentioned in the unit. *(Medium Probability)*
-3. State the main formula or architectural component discussed. *(High Probability)*
 
-#### **Part B — Medium Answer Questions (5 Marks Each)**
-1. Explain the working mechanism of the primary technique in *{topic}* with a neat diagram. *(High Probability)*
-2. Compare and contrast the key components or variants covered in the notes. *(Medium Probability)*
-
-#### **Part C — Long Answer / Essay Questions (10 Marks Each)**
-1. Discuss the complete architecture, mathematical formulation, and real-world applications of *{topic}* in detail. *(Very High Probability)*
-"""
+def pil_safe(value: str) -> str:
+    """Replace characters that Pillow's default font draws as empty boxes."""
+    table = {"\u2014": "-", "\u2013": "-", "\u2022": "|", "\u2018": "'", "\u2019": "'",
+             "\u201c": '"', "\u201d": '"', "\u2192": "->", "\u221a": "sqrt"}
+    for bad, good in table.items():
+        value = value.replace(bad, good)
+    return value
 
 
 def render_fallback_infographic(text: str, title: str = "Campus Learning AI — Infographic") -> Image.Image:
@@ -258,8 +289,8 @@ def render_fallback_infographic(text: str, title: str = "Campus Learning AI — 
     font_num = ImageFont.load_default(size=24)
     font_body = ImageFont.load_default(size=20)
 
-    draw.text((40, 32), title[:52], fill=(255, 255, 255), font=font_title)
-    draw.text((40, 80), "VISUAL STUDY INFOGRAPHIC  •  CAMPUS LEARNING AI (GEN AI CIA-3)", fill=(191, 219, 254), font=font_sub)
+    draw.text((40, 32), pil_safe(title)[:52], fill=(255, 255, 255), font=font_title)
+    draw.text((40, 80), "VISUAL STUDY INFOGRAPHIC  |  CAMPUS LEARNING AI (GEN AI CIA-3)", fill=(191, 219, 254), font=font_sub)
 
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     points = [re.sub(r"^\d+[\.\)]\s*", "", ln) for ln in lines[1:6]] if len(lines) > 1 else lines[:5]
@@ -283,7 +314,7 @@ def render_fallback_infographic(text: str, title: str = "Campus Learning AI — 
         draw.ellipse([(76, y + 30), (126, y + 80)], fill=accent)
         draw.text((94, y + 41), str(idx + 1), fill=(255, 255, 255), font=font_num)
 
-        wrapped = textwrap.wrap(pt, width=78)[:3]
+        wrapped = textwrap.wrap(pil_safe(pt), width=78)[:3]
         text_y = y + 22
         for wline in wrapped:
             draw.text((150, text_y), wline, fill=(241, 245, 249), font=font_body)
@@ -291,11 +322,36 @@ def render_fallback_infographic(text: str, title: str = "Campus Learning AI — 
         y += box_h + 18
 
     draw.rectangle([(0, height - 54), (width, height)], fill=(11, 17, 32))
-    draw.text((40, height - 36), "Generated by Campus Learning AI — Study Smart", fill=(148, 163, 184), font=font_sub)
+    draw.text((40, height - 36), "Generated by Campus Learning AI - Study Smart", fill=(148, 163, 184), font=font_sub)
     return img
 
 
-def generate_trailer_video(text: str, title: str = "Campus Learning AI Trailer") -> str:
+def write_trailer_script(client, text: str) -> Optional[List[str]]:
+    """Ask Gemini for four short trailer lines based on the material."""
+    prompt = (
+        "Write a 4-line movie-style trailer script for the study material below. "
+        "Each line is one punchy, factual sentence of at most 18 words. "
+        "Return ONLY a JSON list of 4 strings.\n\n"
+        f"Material:\n{text[:8000]}"
+    )
+    raw = call_gemini_text(client, prompt)
+    if not raw:
+        return None
+    cleaned = re.sub(r"^```json|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+    try:
+        script = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(script, list):
+        return None
+    return [str(line) for line in script[:4]] or None
+
+
+def generate_trailer_video(
+    text: str,
+    title: str = "Campus Learning AI Trailer",
+    script: Optional[List[str]] = None,
+) -> str:
     """Synthesize a high-quality WebM trailer video with cards, progress bar, and cross-fade transitions."""
     width, height = 1280, 720
     fps = 24
@@ -304,10 +360,10 @@ def generate_trailer_video(text: str, title: str = "Campus Learning AI Trailer")
     fade_frames = 10
 
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    slides = [("COURSE OVERVIEW", title[:55])]
-    for i, ln in enumerate(lines[:4], start=1):
+    slides = [("COURSE OVERVIEW", pil_safe(title)[:55])]
+    for i, ln in enumerate(script or lines[:4], start=1):
         slides.append((f"KEY HIGHLIGHT #{i}", ln[:150]))
-    slides.append(("EXAM READY", "Summarize • Predict • Visualize — Campus Learning AI"))
+    slides.append(("EXAM READY", "Summarize | Predict | Visualize - Campus Learning AI"))
 
     tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".webm")
     out_path = tmp_file.name
@@ -355,7 +411,7 @@ def generate_trailer_video(text: str, title: str = "Campus Learning AI Trailer")
 
         # Heading & body
         draw.text((120, 220), heading, fill=(147, 197, 253), font=font_heading)
-        wrapped = textwrap.wrap(body, width=44)[:5]
+        wrapped = textwrap.wrap(pil_safe(body), width=44)[:5]
         y = 290
         for wline in wrapped:
             draw.text((120, y), wline, fill=(248, 250, 252), font=font_body)
@@ -365,7 +421,7 @@ def generate_trailer_video(text: str, title: str = "Campus Learning AI Trailer")
         progress_w = int(((idx + 1) / total_slides) * (width - 160))
         draw.rounded_rectangle([(80, height - 60), (width - 80, height - 46)], radius=7, fill=(51, 65, 85))
         draw.rounded_rectangle([(80, height - 60), (80 + progress_w, height - 46)], radius=7, fill=accent)
-        draw.text((80, height - 92), "Campus Learning AI • Gen AI CIA-3", fill=(148, 163, 184), font=font_footer)
+        draw.text((80, height - 92), "Campus Learning AI | Gen AI CIA-3", fill=(148, 163, 184), font=font_footer)
 
         rendered_slides.append(cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR))
 
@@ -392,7 +448,7 @@ with st.sidebar:
         "Gemini API Key (Optional)",
         value=os.environ.get("GEMINI_API_KEY", ""),
         type="password",
-        help="Provide a Gemini API key for live LLM/Imagen generation. Leave blank to use built-in Demo Mode.",
+        help="Provide a Gemini API key for live LLM/image generation. Leave blank to use built-in Demo Mode.",
     )
     client = get_genai_client(api_key)
     if client:
@@ -545,14 +601,15 @@ with tab2:
                 if client:
                     prompt = (
                         f"You are an experienced university professor for '{subject_name}'. "
-                        f"Based on the following study material, predict an End-Semester Question Paper "
-                        f"following the '{total_marks}' format. Include Part A (Short 2-mark questions), "
-                        f"Part B (Medium 5-mark questions), and Part C (Long 10-mark questions), "
-                        f"each tagged with [High/Medium Probability].\n\nMaterial:\n{input_text[:8000]}"
+                        "Based on the study material, predict an End-Semester Question Paper. "
+                        "Follow this pattern exactly, including the question counts:\n"
+                        f"{describe_pattern(total_marks)}\n"
+                        "Tag each question [High Probability] or [Medium Probability]. "
+                        f"Output only the paper.\n\nMaterial:\n{input_text[:8000]}"
                     )
                     predicted = call_gemini_text(client, prompt)
                 if not predicted:
-                    predicted = fallback_exam_predictor(input_text, subject_name)
+                    predicted = fallback_exam_predictor(input_text, subject_name, total_marks)
                 st.session_state["m2_result"] = predicted
 
     if "m2_result" in st.session_state:
@@ -577,16 +634,16 @@ with tab3:
                             f"summarizing these concepts visually with icons and flat vector style: "
                             f"{input_text[:500]}"
                         )
-                        response = client.models.generate_images(
-                            model="imagen-3.0-generate-002",
-                            prompt=img_prompt,
-                            config=types.GenerateImagesConfig(number_of_images=1),
+                        response = client.models.generate_content(
+                            model="gemini-3.1-flash-image",
+                            contents=img_prompt,
                         )
-                        if response.generated_images:
-                            img_bytes = response.generated_images[0].image.image_bytes
-                            img_obj = Image.open(io.BytesIO(img_bytes))
-                    except Exception:
-                        img_obj = None
+                        for part in response.candidates[0].content.parts:
+                            if part.inline_data:
+                                img_obj = Image.open(io.BytesIO(part.inline_data.data))
+                                break
+                    except Exception as exc:
+                        st.info(f"Image model unavailable, using the Pillow renderer. ({exc})")
 
                 if img_obj is None:
                     img_obj = render_fallback_infographic(input_text, infographic_title)
@@ -615,8 +672,9 @@ with tab4:
         if not input_text:
             st.warning("Please upload a file or enter study text first.")
         else:
-            with st.spinner("Rendering MP4 trailer video..."):
-                video_path = generate_trailer_video(input_text, trailer_title)
+            with st.spinner("Rendering WebM trailer video..."):
+                script = write_trailer_script(client, input_text) if client else None
+                video_path = generate_trailer_video(input_text, trailer_title, script)
                 st.session_state["m4_video"] = video_path
 
     if "m4_video" in st.session_state and os.path.exists(st.session_state["m4_video"]):

@@ -1,6 +1,6 @@
 # Campus Learning AI — Gen AI CIA 3
 
-A unified single-file Streamlit application (`app.py`) implementing four Generative AI study modules in dark mode, with support for **Gemini API** (`gemini-3.5-flash-lite`, `imagen-3.0-generate-002`) and a built-in **Demo / Offline Mode** when no API key is provided.
+A unified single-file Streamlit application (`app.py`) implementing four Generative AI study modules in dark mode, with support for **Gemini API** (`gemini-3.5-flash-lite`, `gemini-3.1-flash-image`) and a built-in **Demo / Offline Mode** when no API key is provided.
 
 ## Modules
 1. **Module 1 — Summary & Quiz Generator**: Upload `.txt`, `.md`, or `.pdf` study notes to generate structured summaries and an interactive MCQ quiz with instant scoring and explanations.
@@ -15,4 +15,4 @@ streamlit run app.py
 ```
 
 ## Optional: Gemini API Key
-Enter your Gemini API key in the sidebar (or set the `GEMINI_API_KEY` environment variable) to enable live LLM/Imagen generation. Leave it blank to run in Demo Mode.
+Enter your Gemini API key in the sidebar (or set the `GEMINI_API_KEY` environment variable) to enable live LLM/image generation. Leave it blank to run in Demo Mode.
