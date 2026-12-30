@@ -158,45 +158,70 @@ def call_gemini_text(client, prompt: str) -> Optional[str]:
 def fallback_summary_and_quiz(text: str) -> Dict[str, Any]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     title = lines[0][:80] if lines else "Uploaded Study Material"
-    bullets = lines[1:6] if len(lines) > 1 else [text[:180]]
+    content_lines = [ln for ln in lines[1:] if len(ln) > 15]
+    if not content_lines:
+        content_lines = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if len(s.strip()) > 20]
+
+    bullets = content_lines[:6] if content_lines else [text[:180]]
     summary_md = f"### 📌 Topic: {title}\n\n**Key Takeaways:**\n" + "\n".join(
         f"- {b}" for b in bullets
     )
-    quiz = [
-        {
-            "question": f"What is the primary focus of '{title}'?",
-            "options": [
-                "Core concepts and mechanisms described in the uploaded notes",
-                "Unrelated historical trivia",
-                "Hardware assembly instructions",
-                "Financial accounting standards",
-            ],
-            "answer_index": 0,
-            "explanation": "The uploaded document directly introduces and explains these core concepts.",
-        },
-        {
-            "question": "Which of the following is highlighted in the material?",
-            "options": [
-                bullets[0][:70] if bullets else "Key concept 1",
-                "None of the above",
-                "Only deprecated methods",
-                "Randomly generated noise",
-            ],
-            "answer_index": 0,
-            "explanation": "This point appears directly in the uploaded study notes.",
-        },
-        {
-            "question": "Why is structured summarization useful for exam preparation?",
-            "options": [
-                "It condenses key definitions and relationships for quick revision",
-                "It removes all important formulas",
-                "It replaces the need to read any questions",
-                "It only works for images",
-            ],
-            "answer_index": 0,
-            "explanation": "Structured summaries help students recall high-yield concepts quickly.",
-        },
-    ]
+
+    # Extract (concept, explanation) pairs from lines like "1. Self-Attention: Allows..."
+    pairs = []
+    for ln in content_lines:
+        cleaned = re.sub(r"^\d+[\.\)]\s*", "", ln)
+        if ":" in cleaned:
+            term, desc = cleaned.split(":", 1)
+            if len(term.strip()) >= 3 and len(desc.strip()) >= 10:
+                pairs.append((term.strip(), desc.strip()))
+
+    quiz = []
+    # Build up to 5-6 specific questions from parsed concepts
+    for i, (term, desc) in enumerate(pairs[:6]):
+        other_descs = [d for j, (_, d) in enumerate(pairs) if j != i]
+        distractors = (other_descs + [
+            "A hardware-level memory allocation protocol unrelated to this topic.",
+            "A deprecated sorting algorithm used only in legacy compilers.",
+            "An operating system kernel scheduling policy.",
+        ])[:3]
+        options = [desc] + distractors
+        # Deterministic rotation so the correct answer isn't always option A
+        shift = i % 4
+        rotated = options[-shift:] + options[:-shift] if shift else options
+        ans_idx = rotated.index(desc)
+        quiz.append(
+            {
+                "question": f"According to the notes, which statement accurately describes '{term}'?",
+                "options": rotated,
+                "answer_index": ans_idx,
+                "explanation": f"In the notes, {term} is defined as: {desc}",
+            }
+        )
+
+    # Pad to at least 5 questions if fewer than 5 colon-separated concepts were found
+    idx_pad = 0
+    while len(quiz) < 5 and idx_pad < len(content_lines):
+        stmt = re.sub(r"^\d+[\.\)]\s*", "", content_lines[idx_pad])
+        if not any(stmt in q["explanation"] for q in quiz):
+            options = [
+                stmt,
+                "This concept is explicitly excluded from the uploaded unit.",
+                "It refers only to manual data entry without automation.",
+                "None of the concepts in the uploaded material support this.",
+            ]
+            shift = len(quiz) % 4
+            rotated = options[-shift:] + options[:-shift] if shift else options
+            quiz.append(
+                {
+                    "question": f"Which of the following is a key point covered under '{title}'?",
+                    "options": rotated,
+                    "answer_index": rotated.index(stmt),
+                    "explanation": f"Directly stated in the notes: {stmt}",
+                }
+            )
+        idx_pad += 1
+
     return {"summary": summary_md, "quiz": quiz}
 
 
@@ -458,8 +483,9 @@ with tab1:
                 if client:
                     prompt = (
                         "Summarize the following study material with a clear title and bullet takeaways, "
-                        "and generate 3 multiple-choice questions. Return ONLY valid JSON with keys "
-                        "'summary' (markdown string) and 'quiz' (list of objects with 'question', "
+                        "and generate 5 to 6 specific, concept-testing multiple-choice questions directly "
+                        "based on the technical details in the material. Return ONLY valid JSON with keys "
+                        "'summary' (markdown string) and 'quiz' (list of 5-6 objects with 'question', "
                         "'options' (4 strings), 'answer_index' (0-3), 'explanation').\n\n"
                         f"Material:\n{input_text[:8000]}"
                     )
