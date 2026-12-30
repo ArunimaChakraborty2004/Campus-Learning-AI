@@ -138,12 +138,12 @@ def get_genai_client(api_key: str):
 
 
 def call_gemini_text(client, prompt: str) -> Optional[str]:
-    """Call Gemini 2.5 Flash for text generation."""
+    """Call Gemini 3.5 Flash-Lite for text generation."""
     if client is None:
         return None
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=prompt,
         )
         return response.text
